@@ -4,3 +4,8 @@ node_modules/
 !.env.example
 .vercel/
 *.log
+
+.vercel
+
+*firebase-adminsdk*.json
+*service-account*.json
