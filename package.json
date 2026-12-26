@@ -1,6 +1,7 @@
 {
   "name": "creem-firebase-starter",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Minimal Creem billing starter (checkout, atomic webhook, customer portal) for Firebase & Vercel",
   "type": "module",
   "scripts": {

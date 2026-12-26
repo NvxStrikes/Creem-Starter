@@ -58,3 +58,7 @@ npm test
 ```
 
 **Important:** All included tests (`scripts/test-creem-webhook.js` and `scripts/test-billing-endpoints.js`) use **in-memory mocks** for Firestore, Firebase Auth, and `fetch`. They verify handler logic, HMAC signatures, CORS allowlisting, transaction rollback/retry behavior, replay/out-of-order/concurrency handling, and request payloads—they do **not** run against live Creem APIs, live Firebase services, or deployed Firestore rules.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Hamayl Shahbaz.
