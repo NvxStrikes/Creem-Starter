@@ -4,6 +4,8 @@ Minimal Vercel serverless starter for Creem billing backed by Firebase Auth and 
 
 Extracted from [OpenQR](https://openqr.tech)'s billing code. A fuller kit is coming soon at [Baycord](https://baycord.novastrikes.com/?ref=creem-starter).
 
+Independent project, not affiliated with, sponsored or endorsed by Creem.
+
 ## What Is Included
 
 - **`api/_creem.js` + `api/webhook.js`** — Creem webhook endpoint (`POST /api/webhook`):
