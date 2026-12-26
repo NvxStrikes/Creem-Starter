@@ -33,6 +33,9 @@ service cloud.firestore {
     match /creem_processed_events/{eventId} {
       allow read, write: if false;
     }
+    match /creem_unmatched_events/{eventId} {
+      allow read, write: if false;
+    }
     match /creem_test_events/{eventId} {
       allow read, write: if false;
     }

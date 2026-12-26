@@ -20,10 +20,13 @@ import { normalizeEmail } from './_email.js';
 
 const LOG = '[Creem Webhook]';
 
-// Server-only Firestore collection (explicitly denied in firestore.rules).
+// Server-only Firestore collections (explicitly denied in firestore.rules).
 // Every processed live Creem event ID is checked and written inside the same runTransaction
 // as the user document write(s).
 export const CREEM_PROCESSED_EVENTS_COLLECTION = 'creem_processed_events';
+// Live grant events that match no user are recorded here (without PII) and NOT in
+// creem_processed_events, so resending after the buyer signs up can still apply them.
+export const CREEM_UNMATCHED_EVENTS_COLLECTION = 'creem_unmatched_events';
 
 export const CREEM_TERMINATED_STATUSES = ['expired', 'unpaid', 'refunded', 'disputed'];
 
@@ -45,11 +48,19 @@ const STATUS_MAP = {
   expired: 'past_due' // Not final in Creem: payment retries may still succeed.
 };
 
-function getProcessedEventRef(db, eventId) {
+function getEventDocRef(db, collectionName, eventId) {
   const id = String(eventId || '').trim();
   if (!id) return null;
   const safeDocId = id.includes('/') ? encodeURIComponent(id) : id;
-  return db.collection(CREEM_PROCESSED_EVENTS_COLLECTION).doc(safeDocId);
+  return db.collection(collectionName).doc(safeDocId);
+}
+
+function getProcessedEventRef(db, eventId) {
+  return getEventDocRef(db, CREEM_PROCESSED_EVENTS_COLLECTION, eventId);
+}
+
+function getUnmatchedEventRef(db, eventId) {
+  return getEventDocRef(db, CREEM_UNMATCHED_EVENTS_COLLECTION, eventId);
 }
 
 // ── Config ───────────────────────────────────────────────────────────────────
@@ -736,32 +747,30 @@ async function handleLiveEvent({ res, db, admin, m }) {
     : (uidDocs.length > 0 ? uidDocs : placeholderDocs);
 
   if (targets.length === 0) {
-    if (isGrant && !authUserExists && m.identity.email) {
-      const normalized = normalizeEmail(m.identity.email);
-      const placeholderRef = db.collection('users').doc(normalized);
-      const txResult = await db.runTransaction(async (tx) => {
-        const eventSnap = await tx.get(eventRef);
-        if (eventSnap.exists) return { duplicate: true };
-        await tx.get(placeholderRef);
-        tx.set(placeholderRef, {
-          email: normalized,
-          plan: 'pro',
-          planSource: 'creem',
-          planUpdatedAt: new Date(nowMs).toISOString(),
-          createdAt: new Date(nowMs).toISOString(),
-          ...m.fields
+    if (isGrant) {
+      const unmatchedRef = getUnmatchedEventRef(db, m.eventId);
+      if (!unmatchedRef) return res.status(400).send('Invalid event');
+      const unmatchedResult = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(unmatchedRef);
+        if (snap.exists) return { created: false };
+        // Strictly no email or other personal data.
+        tx.set(unmatchedRef, {
+          eventId: m.eventId,
+          eventType: m.eventType,
+          receivedAt: new Date(nowMs).toISOString(),
+          eventAt: m.eventAtIso,
+          subscriptionId: m.identity.subscriptionId || null,
+          customerId: m.identity.customerId || null,
+          productId: m.identity.productId || null,
+          orderId: m.identity.orderId || null
         });
-        tx.set(eventRef, buildProcessedEventRecord(m, nowMs, true, [
-          { docId: 'placeholder', applied: true, reason: m.reason }
-        ]));
-        return { duplicate: false };
+        return { created: true };
       });
-      if (txResult.duplicate) {
-        console.log(`${LOG} Event: ${m.eventType} | Action: SKIPPED | Reason: duplicate_event`);
-        return res.status(200).json({ received: true, skipped: 'duplicate_event' });
-      }
-      console.log(`${LOG} Event: ${m.eventType} | Action: CREATED_USER_PRO | Reason: no Firebase Auth user; created email placeholder`);
-      return res.status(200).json({ received: true });
+      console.warn(
+        `${LOG} Event: ${m.eventType} | ID: ${m.eventId} | Action: UNMATCHED_GRANT | ` +
+        `Reason: no user document found (${unmatchedResult.created ? 'recorded' : 'already recorded'} in ${CREEM_UNMATCHED_EVENTS_COLLECTION})`
+      );
+      return res.status(200).json({ received: true, skipped: 'no_user_found' });
     }
     console.warn(`${LOG} Event: ${m.eventType} | Action: SKIPPED | Reason: no user document found`);
     return res.status(200).json({ received: true, skipped: 'no_user_found' });

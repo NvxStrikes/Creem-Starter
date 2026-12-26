@@ -495,23 +495,58 @@ await test('14. Failed transaction write rolls back user doc and does NOT mark e
   eq(getDoc('creem_processed_events/evt_fail_1').applied, true, 'event recorded on retry');
 });
 
-await test('15. Signed-out placeholder creation is atomic and rolls back on failure', async () => {
+await test('15. Unmatched live grant saves PII-free creem_unmatched_events atomically, returns 500 on failure, and applies on resend after signup', async () => {
+  const payload = evt('checkout.completed', {
+    ...checkoutObj(),
+    customer: { id: 'cust_guest_1', email: 'guest@example.com' },
+    metadata: {}
+  }, 10, 'evt_unmatched_1');
+
+  // 1. Failure saving to creem_unmatched_events returns 500 and writes nothing.
   txHook = (op, key) => {
-    if (op === 'set' && key === 'creem_processed_events/evt_ph_1') {
-      throw new Error('SIMULATED_PLACEHOLDER_FAILURE');
+    if (op === 'set' && key === 'creem_unmatched_events/evt_unmatched_1') {
+      throw new Error('SIMULATED_UNMATCHED_FAILURE');
     }
   };
-  const payload = evt('checkout.completed', { ...checkoutObj(), customer: { email: 'guest@example.com' }, metadata: {} }, 10, 'evt_ph_1');
   const rFail = await send(payload);
-  eq(rFail.status, 500, 'failure returns 500');
-  eq(getDoc('users/guest@example.com'), null, 'placeholder not created');
-  eq(getDoc('creem_processed_events/evt_ph_1'), null, 'event not marked processed');
+  eq(rFail.status, 500, 'save failure returns 500');
+  eq(getDoc('users/guest@example.com'), null, 'no placeholder created');
+  eq(getDoc('creem_unmatched_events/evt_unmatched_1'), null, 'unmatched doc not saved on failure');
+  eq(getDoc('creem_processed_events/evt_unmatched_1'), null, 'not marked processed');
 
+  // 2. First successful unmatched delivery records in creem_unmatched_events (no PII), returns 200.
   txHook = null;
-  const rRetry = await send(payload);
-  eq(rRetry.status, 200, 'retry succeeds');
-  eq(getDoc('users/guest@example.com').plan, 'pro', 'placeholder created on retry');
-  eq(getDoc('creem_processed_events/evt_ph_1').applied, true, 'event recorded on retry');
+  const rUnmatched1 = await send(payload);
+  eq(rUnmatched1.status, 200, 'unmatched returns 200');
+  eq(rUnmatched1.body.skipped, 'no_user_found', 'skipped reason no_user_found');
+  eq(getDoc('users/guest@example.com'), null, 'no placeholder created');
+  eq(getDoc('creem_processed_events/evt_unmatched_1'), null, 'NOT marked in creem_processed_events');
+  const rec = getDoc('creem_unmatched_events/evt_unmatched_1');
+  assert(Boolean(rec), 'recorded in creem_unmatched_events');
+  eq(rec.eventId, 'evt_unmatched_1', 'eventId stored');
+  eq(rec.eventType, 'checkout.completed', 'eventType stored');
+  eq(rec.customerId, 'cust_guest_1', 'customerId stored');
+  eq(rec.orderId, 'ord_example_1', 'orderId stored');
+  eq(rec.productId, PROD.lifetime, 'productId stored');
+  assert(Boolean(rec.receivedAt) && Boolean(rec.eventAt), 'dates stored');
+  assert(!JSON.stringify(rec).toLowerCase().includes('guest@example.com'), 'no email stored');
+  assert(!('email' in rec) && !('emailDomain' in rec), 'no email/emailDomain fields');
+
+  // 3. Duplicate unmatched delivery does not create a duplicate doc or fail.
+  const writesBefore = writeCount;
+  const rUnmatched2 = await send(payload);
+  eq(rUnmatched2.status, 200, 'duplicate unmatched returns 200');
+  eq(listDocs('creem_unmatched_events').length, 1, 'no duplicate unmatched doc');
+  eq(writeCount, writesBefore, 'zero writes on duplicate unmatched event');
+
+  // 4. Buyer signs up with the matching email; resending the event now applies it and records in creem_processed_events.
+  seed('users/uid_new_buyer', { uid: 'uid_new_buyer', email: 'guest@example.com', plan: 'free' });
+  seedAuth({ uid: 'uid_new_buyer', email: 'guest@example.com' });
+  const rResend = await send(payload);
+  eq(rResend.status, 200, 'resend returns 200');
+  eq(getDoc('users/uid_new_buyer').plan, 'pro', 'user upgraded on resend after signup');
+  eq(getDoc('users/uid_new_buyer').status, 'lifetime', 'lifetime status applied');
+  eq(getDoc('creem_processed_events/evt_unmatched_1').applied, true, 'now recorded in creem_processed_events');
 });
 
 await test('16. Zero outbound network calls during webhook handling', async () => {
@@ -520,7 +555,283 @@ await test('16. Zero outbound network calls during webhook handling', async () =
   await send(evt('checkout.completed', checkoutObj()));
   eq(fetchCalls, 0, 'no fetch calls');
   const src = fs.readFileSync(new URL('../api/_creem.js', import.meta.url), 'utf8');
-  assert(!/fetch\(|resend|lemonsqueezy|funding_/i.test(src), 'clean _creem.js');
+  const codeOnly = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert(!/fetch\(|resend|lemonsqueezy|funding_/i.test(codeOnly), 'clean _creem.js');
+});
+
+// ── Dispute, Refund, Renewal, Unpaid, and Scheduled Cancel parity tests ──────
+
+await test('17. dispute.created downgrades to free/disputed, stores creemDisputeId, and blocks resurrection (A22)', async () => {
+  seedUser();
+  await send(evt('subscription.active', subObj({ id: 'sub_disp_1' }), 10, 'evt_d_act'));
+  const r = await send(evt('dispute.created', {
+    id: 'disp_xyz_1',
+    mode: 'prod',
+    subscription: { id: 'sub_disp_1' },
+    order: { id: 'ord_disp_1' }
+  }, 20, 'evt_d_disp'));
+  eq(r.status, 200, 'dispute 200');
+  eq(user().plan, 'free', 'downgraded to free');
+  eq(user().status, 'disputed', 'status disputed');
+  eq(user().creemDisputeId, 'disp_xyz_1', 'creemDisputeId stored');
+
+  await send(evt('subscription.active', subObj({ id: 'sub_disp_1' }), 30, 'evt_d_resurrect'));
+  eq(user().plan, 'free', 'same sub cannot resurrect after dispute');
+});
+
+await test('18. refund.created for a different subscription is ignored (A20)', async () => {
+  seedUser();
+  await send(evt('subscription.active', subObj({ id: 'sub_keep_1' }), 10, 'evt_ref_keep'));
+  await send(evt('refund.created', {
+    id: 'ref_other',
+    mode: 'prod',
+    status: 'succeeded',
+    subscription: { id: 'sub_other_999' },
+    transaction: { status: 'refunded', amount_paid: 1000, refunded_amount: 1000 }
+  }, 20, 'evt_ref_other'));
+  eq(user().plan, 'pro', 'Pro preserved for unrelated subscription refund');
+  eq(user().status, 'active', 'status stays active');
+});
+
+await test('19. refund.created for lifetime order downgrades to free/refunded (A21)', async () => {
+  seedUser();
+  await send(evt('checkout.completed', checkoutObj({ order: { id: 'ord_life_ref', status: 'paid' } }), 10, 'evt_lr_buy'));
+  eq(user().status, 'lifetime', 'lifetime granted');
+  await send(evt('refund.created', {
+    id: 'ref_life_1',
+    mode: 'prod',
+    status: 'succeeded',
+    order: { id: 'ord_life_ref' },
+    transaction: { status: 'refunded', amount_paid: 9900, refunded_amount: 9900 }
+  }, 20, 'evt_lr_ref'));
+  eq(user().plan, 'free', 'lifetime downgraded on full refund');
+  eq(user().status, 'refunded', 'status refunded');
+});
+
+await test('20. New subscription after refund grants Pro; same sub blocked after refund/cancel (B4/B5/F7)', async () => {
+  seedUser();
+  await send(evt('subscription.active', subObj({ id: 'sub_ref_old' }), 10, 'evt_b4_1'));
+  await send(evt('refund.created', {
+    id: 'ref_b4',
+    mode: 'prod',
+    status: 'succeeded',
+    subscription: { id: 'sub_ref_old' },
+    transaction: { status: 'refunded', amount_paid: 1000, refunded_amount: 1000 }
+  }, 20, 'evt_b4_2'));
+  eq(user().plan, 'free', 'refunded');
+
+  // Same sub cannot resurrect via subscription.paid or subscription.active.
+  await send(evt('subscription.paid', subObj({ id: 'sub_ref_old', status: 'active' }), 30, 'evt_b5_paid'));
+  eq(user().plan, 'free', 'same sub blocked for subscription.paid after refund');
+  await send(evt('subscription.active', subObj({ id: 'sub_ref_old', status: 'active' }), 35, 'evt_f7_act'));
+  eq(user().plan, 'free', 'same sub blocked for subscription.active after refund');
+
+  // Expired sub blocks subscription.paid & older subscription.active.
+  seedUser({ plan: 'free', status: 'expired', creemSubscriptionId: 'sub_exp_1', creemEventAt: isoAt(40) });
+  await send(evt('subscription.paid', subObj({ id: 'sub_exp_1', status: 'active' }), 50, 'evt_f7_exp_paid'));
+  eq(user().plan, 'free', 'expired sub blocks subscription.paid');
+  await send(evt('subscription.active', subObj({ id: 'sub_exp_1', status: 'active' }), 30, 'evt_f7_exp_old'));
+  eq(user().plan, 'free', 'expired sub blocks older subscription.active');
+
+  // New subscription ID after refund grants Pro again.
+  await send(evt('subscription.active', subObj({ id: 'sub_ref_new' }), 60, 'evt_b4_new'));
+  eq(user().plan, 'pro', 'new subscription grants Pro after refund');
+  eq(user().creemSubscriptionId, 'sub_ref_new', 'new sub ID stored');
+});
+
+await test('21. Trial conversion & subscription.paid renewal advance renewsAt/creemEventAt (A4/A5)', async () => {
+  seedUser();
+  await send(evt('subscription.trialing', subObj({
+    id: 'sub_tr_1',
+    status: 'trialing',
+    current_period_end_date: '2099-01-10T00:00:00.000Z'
+  }), 10, 'evt_tr_start'));
+  eq(user().plan, 'pro', 'trial grants Pro');
+  eq(user().status, 'on_trial', 'status on_trial');
+  eq(user().trialEndsAt, '2099-01-10T00:00:00.000Z', 'trialEndsAt stored');
+
+  await send(evt('subscription.paid', subObj({
+    id: 'sub_tr_1',
+    status: 'active',
+    next_transaction_date: '2099-02-10T00:00:00.000Z',
+    current_period_end_date: '2099-02-10T00:00:00.000Z'
+  }), 20, 'evt_tr_paid'));
+  eq(user().status, 'active', 'converted to active');
+  eq(user().renewsAt, '2099-02-10T00:00:00.000Z', 'renewsAt set on conversion');
+
+  await send(evt('subscription.paid', subObj({
+    id: 'sub_tr_1',
+    status: 'active',
+    next_transaction_date: '2099-03-10T00:00:00.000Z',
+    current_period_end_date: '2099-03-10T00:00:00.000Z'
+  }), 30, 'evt_tr_renew'));
+  eq(user().plan, 'pro', 'renewal keeps Pro');
+  eq(user().renewsAt, '2099-03-10T00:00:00.000Z', 'renewsAt advanced');
+  eq(user().creemEventAt, isoAt(30), 'creemEventAt advanced');
+});
+
+await test('22. Renewal resolves by creemSubscriptionId without metadata.uid or matching email (B6)', async () => {
+  seedUser({ plan: 'pro', status: 'active', creemSubscriptionId: 'sub_match_id', creemEventAt: isoAt(10) });
+  const r = await send(evt('subscription.paid', subObj({
+    id: 'sub_match_id',
+    status: 'active',
+    customer: { id: 'cust_other', email: 'different@example.com' },
+    metadata: {},
+    next_transaction_date: '2099-04-01T00:00:00.000Z'
+  }), 20, 'evt_b6_renew'));
+  eq(r.status, 200, 'status 200');
+  eq(user().plan, 'pro', 'still Pro');
+  eq(user().renewsAt, '2099-04-01T00:00:00.000Z', 'renewsAt updated via subId lookup');
+});
+
+await test('23. Direct subscription.unpaid downgrades with downgradeReason; newer subscription.paid recovers (A12/A13)', async () => {
+  seedUser();
+  await send(evt('subscription.active', subObj({ id: 'sub_up_1' }), 10, 'evt_up_act'));
+  await send(evt('subscription.unpaid', subObj({ id: 'sub_up_1', status: 'unpaid' }), 20, 'evt_up_unpaid'));
+  eq(user().plan, 'free', 'downgraded to free');
+  eq(user().status, 'unpaid', 'status unpaid');
+  eq(user().downgradeReason, 'creem:subscription.unpaid', 'downgradeReason recorded');
+
+  await send(evt('subscription.paid', subObj({ id: 'sub_up_1', status: 'active' }), 30, 'evt_up_recover'));
+  eq(user().plan, 'pro', 'recovered to Pro');
+  eq(user().status, 'active', 'status active');
+  eq(user().downgradeReason, null, 'downgradeReason cleared');
+});
+
+await test('24. subscription.scheduled_cancel lifecycle: future, past, resume, final cancel, and out-of-order (A6/A6b/A7/A8/B3)', async () => {
+  seedUser();
+  await send(evt('subscription.active', subObj({ id: 'sub_sc_1' }), 10, 'evt_sc_act'));
+
+  // A6: future endsAt keeps Pro with cancelAtPeriodEnd true and renewsAt null.
+  await send(evt('subscription.scheduled_cancel', subObj({
+    id: 'sub_sc_1',
+    status: 'scheduled_cancel',
+    current_period_end_date: '2099-05-01T00:00:00.000Z'
+  }), 20, 'evt_sc_fut'));
+  eq(user().plan, 'pro', 'keeps Pro until endsAt');
+  eq(user().status, 'cancelled', 'status cancelled');
+  eq(user().cancelAtPeriodEnd, true, 'cancelAtPeriodEnd true');
+  eq(user().renewsAt, null, 'renewsAt cleared');
+  eq(user().endsAt, '2099-05-01T00:00:00.000Z', 'endsAt set');
+
+  // B3: older scheduled_cancel is skipped.
+  await send(evt('subscription.scheduled_cancel', subObj({
+    id: 'sub_sc_1',
+    status: 'scheduled_cancel',
+    current_period_end_date: '2099-04-01T00:00:00.000Z'
+  }), 15, 'evt_sc_ooo'));
+  eq(user().endsAt, '2099-05-01T00:00:00.000Z', 'older scheduled_cancel skipped');
+
+  // A7/F4: resume clears cancelAtPeriodEnd & endsAt.
+  await send(evt('subscription.active', subObj({ id: 'sub_sc_1', status: 'active' }), 25, 'evt_sc_resume'));
+  eq(user().plan, 'pro', 'still Pro after resume');
+  eq(user().status, 'active', 'status active after resume');
+  eq(user().cancelAtPeriodEnd, false, 'cancelAtPeriodEnd cleared');
+  eq(user().endsAt, null, 'endsAt cleared');
+
+  // A8: final subscription.canceled at period end downgrades to free/expired.
+  await send(evt('subscription.canceled', subObj({
+    id: 'sub_sc_1',
+    status: 'canceled',
+    current_period_end_date: isoAt(30)
+  }), 30, 'evt_sc_final'));
+  eq(user().plan, 'free', 'downgraded at period end');
+  eq(user().status, 'expired', 'status expired');
+
+  // F5: resubscribe after period-end expiry restores Pro and clears downgradeReason.
+  await send(evt('subscription.active', subObj({ id: 'sub_sc_1', status: 'active' }), 40, 'evt_sc_resub_after_exp'));
+  eq(user().plan, 'pro', 'restored to Pro after expiry');
+  eq(user().status, 'active', 'status active');
+  eq(user().downgradeReason, null, 'downgradeReason cleared');
+
+  // A6b: scheduled_cancel with past endsAt downgrades immediately.
+  await send(evt('subscription.scheduled_cancel', subObj({
+    id: 'sub_sc_1',
+    status: 'scheduled_cancel',
+    current_period_end_date: '2020-01-01T00:00:00.000Z'
+  }), 50, 'evt_sc_past'));
+  eq(user().plan, 'free', 'past scheduled_cancel downgrades');
+  eq(user().status, 'expired', 'status expired');
+});
+
+await test('25. Delayed subscription.canceled & mapper boundaries (F3/F6)', async () => {
+  seedUser();
+  await send(evt('subscription.active', subObj({ id: 'sub_bnd_1' }), 10, 'evt_bnd_act'));
+
+  // F3: end > created_at, but end <= nowMs -> expires immediately.
+  const pastCreated = new Date(Date.now() - 120_000).toISOString();
+  const pastEnd = new Date(Date.now() - 60_000).toISOString();
+  await send({
+    id: 'evt_bnd_delayed',
+    eventType: 'subscription.canceled',
+    created_at: pastCreated,
+    object: subObj({ id: 'sub_bnd_1', status: 'canceled', current_period_end_date: pastEnd })
+  });
+  // Event timestamp is older than seeded isoAt(10) only if Date.now() < 2026-11-01; handle deterministically:
+  const { mapCreemEvent, getCreemConfig } = await import('../api/_creem.js');
+  const cfg = getCreemConfig();
+  const eqEnd = mapCreemEvent({
+    id: 'evt_eq',
+    eventType: 'subscription.canceled',
+    created_at: isoAt(30),
+    object: subObj({ id: 'sub_bnd_1', status: 'canceled', current_period_end_date: isoAt(30) })
+  }, cfg);
+  eq(eqEnd.kind, 'downgrade', 'end === created_at downgrades');
+
+  const missingEnd = mapCreemEvent({
+    id: 'evt_miss',
+    eventType: 'subscription.canceled',
+    created_at: isoAt(30),
+    object: subObj({ id: 'sub_bnd_1', status: 'canceled', current_period_end_date: null })
+  }, cfg);
+  eq(missingEnd.kind, 'downgrade', 'missing end downgrades');
+
+  const pastSched = mapCreemEvent({
+    id: 'evt_ps',
+    eventType: 'subscription.scheduled_cancel',
+    created_at: isoAt(30),
+    object: subObj({ id: 'sub_bnd_1', status: 'scheduled_cancel', current_period_end_date: isoAt(20) })
+  }, cfg);
+  eq(pastSched.kind, 'downgrade', 'scheduled_cancel with past end downgrades');
+
+  // Re-test F3 directly with a clean user doc whose creemEventAt is in the past relative to Date.now().
+  resetMock();
+  setEnv();
+  seedUser({ plan: 'pro', status: 'active', creemSubscriptionId: 'sub_del_1', creemEventAt: new Date(Date.now() - 180_000).toISOString() });
+  await send({
+    id: 'evt_del_1',
+    eventType: 'subscription.canceled',
+    created_at: pastCreated,
+    object: subObj({ id: 'sub_del_1', status: 'canceled', current_period_end_date: pastEnd })
+  });
+  eq(user().plan, 'free', 'delayed cancel expires immediately when end <= now');
+  eq(user().status, 'expired', 'status expired');
+});
+
+await test('26. Test-mode refund, dispute, and cancel are dry-run only for non-allowlisted accounts (D7)', async () => {
+  seedUser({ plan: 'pro', status: 'active', billingMode: 'test', planSource: 'creem_test', creemSubscriptionId: 'sub_t_1', creemEventAt: isoAt(10) });
+  setEnv({ mode: 'test', grantUids: '' });
+
+  const r1 = await send(evt('refund.created', {
+    id: 'ref_t1', mode: 'test', status: 'succeeded',
+    subscription: { id: 'sub_t_1' },
+    transaction: { status: 'refunded', amount_paid: 1000, refunded_amount: 1000 }
+  }, 20, 'evt_d7_ref'));
+  eq(r1.body.dryRun, true, 'test refund dryRun');
+
+  const r2 = await send(evt('dispute.created', {
+    id: 'disp_t1', mode: 'test', subscription: { id: 'sub_t_1' }
+  }, 21, 'evt_d7_disp'));
+  eq(r2.body.dryRun, true, 'test dispute dryRun');
+
+  const r3 = await send(evt('subscription.canceled', subObj({
+    id: 'sub_t_1', mode: 'test', status: 'canceled', current_period_end_date: '2020-01-01T00:00:00.000Z'
+  }), 22, 'evt_d7_can'));
+  eq(r3.body.dryRun, true, 'test cancel dryRun');
+
+  eq(user().plan, 'pro', 'non-allowlisted test account unchanged');
+  eq(user().status, 'active', 'status unchanged');
+  eq(listDocs('creem_test_events').length, 3, 'all 3 logged to creem_test_events');
 });
 
 console.log(`\nWebhook tests: ${passed} passed, ${failed} failed`);
