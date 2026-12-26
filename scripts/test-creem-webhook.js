@@ -52,7 +52,9 @@ let fallbackLiveSub = null; // defaults to incoming event's subscription snapsho
 globalThis.fetch = async (url, opts = {}) => {
   fetchCalls++;
   lastFetch = { url, method: opts.method || 'GET', headers: opts.headers || {} };
-  if (opts.method !== 'GET' || !String(url).includes('/v1/subscriptions/')) {
+  const parsed = new URL(String(url));
+  // Strictly accept GET /v1/subscriptions?subscription_id=<id>; reject the old path form.
+  if (opts.method !== 'GET' || parsed.pathname !== '/v1/subscriptions' || !parsed.searchParams.has('subscription_id')) {
     throw new Error(`Unexpected outbound fetch: ${opts.method} ${url}`);
   }
   if (fetchFailure instanceof Error) throw fetchFailure;
@@ -63,7 +65,7 @@ globalThis.fetch = async (url, opts = {}) => {
       json: async () => fetchFailure.body
     };
   }
-  const subId = decodeURIComponent(String(url).split('/v1/subscriptions/')[1]);
+  const subId = parsed.searchParams.get('subscription_id');
   const live = liveSubs.get(subId) || fallbackLiveSub;
   if (!live) {
     return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
@@ -597,16 +599,16 @@ await test('15. Unmatched live grant saves PII-free creem_unmatched_events atomi
   eq(getDoc('creem_processed_events/evt_unmatched_1').applied, true, 'now recorded in creem_processed_events');
 });
 
-await test('16. Outbound fetch is limited to GET /v1/subscriptions/{id}; lifetime makes zero calls', async () => {
+await test('16. Outbound fetch is limited to GET /v1/subscriptions?subscription_id={id}; lifetime makes zero calls', async () => {
   seedUser();
   fetchCalls = 0;
   await send(evt('checkout.completed', checkoutObj()));
   eq(fetchCalls, 0, 'lifetime checkout.completed makes zero fetch calls');
 
-  await send(evt('subscription.active', subObj({ id: 'sub_fetch_check' })));
+  await send(evt('subscription.active', subObj({ id: 'sub/fetch check' })));
   eq(fetchCalls, 1, 'subscription.* makes 1 fetch call');
   eq(lastFetch.method, 'GET', 'uses GET');
-  assert(lastFetch.url.endsWith('/v1/subscriptions/sub_fetch_check'), 'calls /v1/subscriptions/{id}');
+  assert(lastFetch.url.endsWith('/v1/subscriptions?subscription_id=sub%2Ffetch%20check'), 'encodes subscription_id in query param');
   eq(lastFetch.headers['x-api-key'], 'creem_key_mock', 'sends x-api-key header');
 
   const src = fs.readFileSync(new URL('../api/_creem.js', import.meta.url), 'utf8');
@@ -905,7 +907,7 @@ await test('27. Resent stale subscription.paid (trialing) with NEW id/created_at
   eq(user().plan, 'pro', 'live keeps Pro until endsAt');
   eq(user().status, 'cancelled', 'live status stays cancelled, NOT on_trial');
   eq(user().cancelAtPeriodEnd, true, 'cancelAtPeriodEnd preserved');
-  assert(lastFetch.url.startsWith('https://api.creem.io/v1/subscriptions/sub_resend_1'), 'live uses prod API base');
+  assert(lastFetch.url.startsWith('https://api.creem.io/v1/subscriptions?subscription_id=sub_resend_1'), 'live uses prod API base');
 
   // Test path
   resetMock();
@@ -921,7 +923,7 @@ await test('27. Resent stale subscription.paid (trialing) with NEW id/created_at
   eq(rTest.status, 200, 'test resend 200');
   eq(user().status, 'cancelled', 'test status stays cancelled, NOT on_trial');
   eq(user().cancelAtPeriodEnd, true, 'test cancelAtPeriodEnd preserved');
-  assert(lastFetch.url.startsWith('https://test-api.creem.io/v1/subscriptions/sub_resend_t1'), 'test uses test API base');
+  assert(lastFetch.url.startsWith('https://test-api.creem.io/v1/subscriptions?subscription_id=sub_resend_t1'), 'test uses test API base');
 });
 
 await test('28. Refunded account does NOT regain access on resend even if live API returns active; new sub still grants', async () => {

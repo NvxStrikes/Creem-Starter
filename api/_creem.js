@@ -676,7 +676,7 @@ async function applyToDocInTransaction(db, docRef, m, planSource, nowMs) {
 }
 
 export async function fetchLiveCreemSubscription(subscriptionId, config, { timeoutMs = CREEM_SUB_FETCH_TIMEOUT_MS } = {}) {
-  const url = `${config.apiBase}/v1/subscriptions/${encodeURIComponent(subscriptionId)}`;
+  const url = `${config.apiBase}/v1/subscriptions?subscription_id=${encodeURIComponent(subscriptionId)}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -686,6 +686,7 @@ export async function fetchLiveCreemSubscription(subscriptionId, config, { timeo
       signal: controller.signal
     });
     if (!res.ok) {
+      console.error(`${LOG} Creem subscription fetch failed | status=${res.status}`);
       throw new Error(`Creem subscription fetch failed with HTTP ${res.status}`);
     }
     const data = await res.json();
@@ -700,7 +701,7 @@ export async function fetchLiveCreemSubscription(subscriptionId, config, { timeo
 
 /**
  * Rewrites a mapped subscription.* event using the authoritative live subscription
- * returned by GET /v1/subscriptions/{id} so stale snapshots and manual resends
+ * returned by GET /v1/subscriptions?subscription_id={id} so stale snapshots and manual resends
  * (which carry a new event id and created_at) cannot revert current state.
  */
 export function applyLiveSubscriptionState(m, liveSub, config, nowMs = Date.now()) {
