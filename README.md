@@ -56,7 +56,8 @@ npm install
    npx firebase-tools deploy --only firestore:rules --project <YOUR_FIREBASE_PROJECT_ID>
    ```
    *(You can also paste the contents of `firestore.rules` directly into the Firebase Console Rules editor and publish.)*
-6. Download a Firebase Admin **service account JSON** key from Firebase Console (**Project settings → Service accounts → Generate new private key**). Store it **outside** this repository (never commit it).
+6. Download a Firebase Admin **service account JSON** key from Firebase Console (**Project settings → Service accounts → Generate new private key**).
+   > **WARNING:** Store the downloaded JSON file **outside** this project folder (for example, in a private folder outside the repo). Vercel can serve files inside the project root publicly as static assets, and a renamed JSON key could bypass `.vercelignore` / `.gitignore` patterns and expose your Firebase Admin credentials. Never commit it.
 
 ### Step 3: Turn the service account JSON into one line
 
@@ -67,6 +68,8 @@ node scripts/minify-service-account.mjs "C:\path\to\service-account.json" | Set-
 ```
 
 The script checks that `type`, `project_id`, `private_key`, and `client_email` are present strings and writes a single-line JSON string suitable for `FIREBASE_SERVICE_ACCOUNT`.
+
+> **Public files note:** `.vercelignore` blocks `.env*`, service account JSON patterns (`*firebase-adminsdk*.json`, `*service-account*.json`, `*service_account*.json`), `*.pem`, `*.key`, `scripts/`, `firestore.rules`, `README.md`, `LICENSE`, and `.gitignore` from being uploaded or served publicly by Vercel while keeping `api/`, `package.json`, `package-lock.json`, and `vercel.json` so all API routes work.
 
 ### Step 4: Create Creem test products, API key, and webhook
 

@@ -5,7 +5,8 @@ node_modules/
 .vercel/
 *.log
 
-.vercel
-
 *firebase-adminsdk*.json
 *service-account*.json
+*service_account*.json
+*.pem
+*.key

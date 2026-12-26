@@ -1,3 +1,15 @@
+# Secrets & local config
+.env*
 *firebase-adminsdk*.json
 *service-account*.json
-.env*
+*service_account*.json
+*.pem
+*.key
+*.log
+
+# Not needed by API routes — prevent Vercel from serving these publicly
+scripts/
+firestore.rules
+README.md
+LICENSE
+.gitignore
