@@ -28,7 +28,7 @@ If a live grant webhook still arrives without a matching user:
 1. No plan is granted and nothing is written to `users/*` or `creem_processed_events`.
 2. The event is recorded atomically (without duplicates, and without email or other personal data) in the server-only `creem_unmatched_events` collection (`eventId`, `eventType`, `receivedAt`, `eventAt`, `subscriptionId`, `customerId`, `productId`, `orderId`).
 3. The handler logs a warning and returns `200` (or `500` if saving the unmatched record fails).
-4. **How to handle an unmatched payment:** Once the buyer signs up / creates their account with the matching email (or you link the purchase IDs manually), resend the webhook event from the Creem dashboard. Because it was never marked in `creem_processed_events`, the resend will process and apply normally.
+4. **How to handle an unmatched payment:** First confirm in the Creem dashboard that the payment has not been refunded, disputed, or cancelled. Once the buyer has an account with a **verified email** matching the payment (or you link the purchase IDs manually), resend the webhook event from the Creem dashboard. Because it was never marked in `creem_processed_events`, the resend will process and apply normally.
 
 ## Environment Variables
 
