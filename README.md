@@ -11,7 +11,7 @@ Minimal Vercel serverless starter for Creem billing backed by Firebase Auth and 
   - Never creates signed-out placeholder user documents. Unmatched live grant events are recorded atomically (without duplicates and without email or other personal data) in `creem_unmatched_events` and are **not** marked in `creem_processed_events`, so resending after the buyer signs up can still apply them. Returns `200`, or `500` if saving fails.
   - Protects against out-of-order events (`creemEventAt` is monotonic) and protects `planSource: 'manual_override'` accounts from old subscription/order events.
   - Test-mode events default to `dryRun: true` (logged to `creem_test_events` without raw email) unless the target UID is in `CREEM_TEST_GRANT_UIDS`.
-  - Makes zero outbound network calls and sends no inline emails during webhook handling.
+  - For `subscription.*` events (both live and test paths), calls `GET /v1/subscriptions/{id}` (5s timeout) using `CREEM_API_KEY` and `CREEM_API_BASE` and uses the live subscription's status and dates instead of the event's snapshot—so manual resends (which get a new event `id` and `created_at`) cannot revert current state. If the fetch fails, nothing is changed, the event is not marked processed, and the handler returns `500`. Lifetime `checkout.completed` events make no outbound call. No inline emails are sent.
 - **`api/billing.js`** (rewritten in `vercel.json`):
   - `POST /api/create-checkout` — requires Firebase ID token, blocks duplicate active/lifetime plans (`409`), calls Creem `POST /v1/checkouts`, writes `pendingCheckouts/{requestId}`.
   - `GET /api/billing-status` — requires Firebase ID token, computes `effectivePlan()`, and downgrades expired cancelled Creem accounts (`plan: 'free'`, `status: 'expired'`).
@@ -96,8 +96,8 @@ The script checks that `type`, `project_id`, `private_key`, and `client_email` a
    | `FIREBASE_SERVICE_ACCOUNT` | All endpoints | Paste the single-line JSON from Step 3 |
    | `CREEM_WEBHOOK_SECRET` | `POST /api/webhook` | Signing secret from Creem |
    | `CREEM_EXPECTED_MODE` | `POST /api/webhook` | `test` (for Test Mode) or `prod` (Production) |
-   | `CREEM_API_KEY` | `create-checkout`, `portal-link` | Creem API key |
-   | `CREEM_API_BASE` | `create-checkout`, `portal-link` | `https://test-api.creem.io` (must be `https://`) |
+   | `CREEM_API_KEY` | `POST /api/webhook` (`subscription.*`), `create-checkout`, `portal-link` | Creem API key (must match Test vs Prod mode) |
+   | `CREEM_API_BASE` | `POST /api/webhook` (`subscription.*`), `create-checkout`, `portal-link` | `https://test-api.creem.io` for test mode, `https://api.creem.io` for prod (must be `https://`) |
    | `CREEM_PRODUCT_MONTHLY` | `create-checkout`, webhook | Monthly product ID (leave empty if unused) |
    | `CREEM_PRODUCT_YEARLY` | `create-checkout`, webhook | Yearly product ID (leave empty if unused) |
    | `CREEM_PRODUCT_LIFETIME` | `create-checkout`, webhook | Lifetime product ID (leave empty if unused) |
@@ -224,9 +224,10 @@ Invoke-RestMethod -Method Post `
 | `portal-link` | `404` | `{"error":"No Creem billing account found for this user."}` | `users/{uid}.creemCustomerId` is not set yet (no completed webhook has applied to this user). |
 | `webhook.js` | `405` | `Method not allowed` | Webhook only accepts `POST`. |
 | `webhook.js` | `503` | `Creem webhook not configured` | `CREEM_WEBHOOK_SECRET` or `CREEM_EXPECTED_MODE` (`test` or `prod`) is missing/invalid. |
+| `webhook.js` | `503` | `Creem webhook API not configured` | `CREEM_API_KEY` or `CREEM_API_BASE` is missing/invalid when handling a `subscription.*` event. |
 | `webhook.js` | `401` | `Invalid signature` | Missing or wrong `creem-signature` HMAC-SHA256 header. Confirm `CREEM_WEBHOOK_SECRET` matches the Creem endpoint secret and no middleware modified the raw body. |
 | `webhook.js` | `400` | `{"error":"mode_mismatch"}` | Payload `mode` (`test`/`prod`) does not match `CREEM_EXPECTED_MODE`. |
-| `webhook.js` | `500` | `Internal error` | Unexpected Firestore/transaction error (rolled back; event not marked processed so Creem retries). Check Vercel function logs. |
+| `webhook.js` | `500` | `Internal error` | Unexpected Firestore/transaction error or `GET /v1/subscriptions/{id}` failure/timeout (5s). Nothing is changed and the event is not marked processed so Creem retries. Check Vercel function logs. |
 
 ---
 

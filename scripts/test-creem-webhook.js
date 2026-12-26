@@ -13,13 +13,22 @@ const PROD = {
   lifetime: 'prod_lifetime_example'
 };
 
-function setEnv({ mode = 'prod', secret = CREEM_SECRET, products = PROD, grantUids = '' } = {}) {
+function setEnv({
+  mode = 'prod',
+  secret = CREEM_SECRET,
+  products = PROD,
+  grantUids = '',
+  apiKey = 'creem_key_mock',
+  apiBase = mode === 'test' ? 'https://test-api.creem.io' : 'https://api.creem.io'
+} = {}) {
   const set = (k, v) => {
     if (v === undefined || v === null) delete process.env[k];
     else process.env[k] = v;
   };
   set('CREEM_WEBHOOK_SECRET', secret);
   set('CREEM_EXPECTED_MODE', mode);
+  set('CREEM_API_KEY', apiKey);
+  set('CREEM_API_BASE', apiBase);
   set('CREEM_PRODUCT_MONTHLY', products?.monthly);
   set('CREEM_PRODUCT_YEARLY', products?.yearly);
   set('CREEM_PRODUCT_LIFETIME', products?.lifetime);
@@ -30,25 +39,50 @@ if (!admin.apps.length) admin.initializeApp({ projectId: 'starter-mock-test' });
 
 const store = new Map();
 const authUsers = new Map();
+const liveSubs = new Map(); // subId -> live subscription object returned by GET /v1/subscriptions/{id}
 let writeCount = 0;
 let txCommitCount = 0;
 let txHook = null;
 let txQueue = Promise.resolve();
 let fetchCalls = 0;
+let lastFetch = null;
+let fetchFailure = null; // optional Error or { status, body }
+let fallbackLiveSub = null; // defaults to incoming event's subscription snapshot unless liveSubs has an override
 
-globalThis.fetch = async () => {
+globalThis.fetch = async (url, opts = {}) => {
   fetchCalls++;
-  throw new Error('Unexpected outbound fetch during webhook handling');
+  lastFetch = { url, method: opts.method || 'GET', headers: opts.headers || {} };
+  if (opts.method !== 'GET' || !String(url).includes('/v1/subscriptions/')) {
+    throw new Error(`Unexpected outbound fetch: ${opts.method} ${url}`);
+  }
+  if (fetchFailure instanceof Error) throw fetchFailure;
+  if (fetchFailure) {
+    return {
+      ok: fetchFailure.status >= 200 && fetchFailure.status < 300,
+      status: fetchFailure.status,
+      json: async () => fetchFailure.body
+    };
+  }
+  const subId = decodeURIComponent(String(url).split('/v1/subscriptions/')[1]);
+  const live = liveSubs.get(subId) || fallbackLiveSub;
+  if (!live) {
+    return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+  }
+  return { ok: true, status: 200, json: async () => live };
 };
 
 function resetMock() {
   store.clear();
   authUsers.clear();
+  liveSubs.clear();
   writeCount = 0;
   txCommitCount = 0;
   txHook = null;
   txQueue = Promise.resolve();
   fetchCalls = 0;
+  lastFetch = null;
+  fetchFailure = null;
+  fallbackLiveSub = null;
 }
 
 function seed(path, data) {
@@ -244,6 +278,13 @@ function sign(raw, secret = CREEM_SECRET) {
 
 async function send(payload, { signature, omitSignature = false, rawOverride } = {}) {
   const raw = rawOverride !== undefined ? rawOverride : JSON.stringify(payload);
+  // When a test does not pin a custom live state via liveSubs.set(), echo the event's own
+  // subscription snapshot so existing lifecycle tests continue to reflect their scenario.
+  if (payload?.eventType?.startsWith('subscription.') && payload?.object && typeof payload.object === 'object') {
+    fallbackLiveSub = payload.object;
+  } else {
+    fallbackLiveSub = null;
+  }
   const req = Readable.from([Buffer.from(raw)]);
   req.method = 'POST';
   req.headers = {};
@@ -465,6 +506,13 @@ await test('12. Concurrent duplicate deliveries apply exactly once inside runTra
 
 await test('13. Concurrent distinct older and newer events converge to newer state', async () => {
   seedUser();
+  liveSubs.set('sub_race1', {
+    id: 'sub_race1',
+    status: 'active',
+    product: { id: PROD.monthly },
+    current_period_end_date: '2099-01-01T00:00:00.000Z',
+    next_transaction_date: '2099-01-01T00:00:00.000Z'
+  });
   const newer = evt('subscription.active', subObj({ id: 'sub_race1' }), 20, 'evt_race_new');
   const older = evt('subscription.unpaid', subObj({ id: 'sub_race1', status: 'unpaid' }), 10, 'evt_race_old');
   await Promise.all([send(newer), send(older)]);
@@ -549,14 +597,21 @@ await test('15. Unmatched live grant saves PII-free creem_unmatched_events atomi
   eq(getDoc('creem_processed_events/evt_unmatched_1').applied, true, 'now recorded in creem_processed_events');
 });
 
-await test('16. Zero outbound network calls during webhook handling', async () => {
+await test('16. Outbound fetch is limited to GET /v1/subscriptions/{id}; lifetime makes zero calls', async () => {
   seedUser();
-  await send(evt('subscription.active', subObj()));
+  fetchCalls = 0;
   await send(evt('checkout.completed', checkoutObj()));
-  eq(fetchCalls, 0, 'no fetch calls');
+  eq(fetchCalls, 0, 'lifetime checkout.completed makes zero fetch calls');
+
+  await send(evt('subscription.active', subObj({ id: 'sub_fetch_check' })));
+  eq(fetchCalls, 1, 'subscription.* makes 1 fetch call');
+  eq(lastFetch.method, 'GET', 'uses GET');
+  assert(lastFetch.url.endsWith('/v1/subscriptions/sub_fetch_check'), 'calls /v1/subscriptions/{id}');
+  eq(lastFetch.headers['x-api-key'], 'creem_key_mock', 'sends x-api-key header');
+
   const src = fs.readFileSync(new URL('../api/_creem.js', import.meta.url), 'utf8');
   const codeOnly = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
-  assert(!/fetch\(|resend|lemonsqueezy|funding_/i.test(codeOnly), 'clean _creem.js');
+  assert(!/resend|lemonsqueezy|funding_/i.test(codeOnly), 'clean _creem.js');
 });
 
 // ── Dispute, Refund, Renewal, Unpaid, and Scheduled Cancel parity tests ──────
@@ -690,7 +745,7 @@ await test('23. Direct subscription.unpaid downgrades with downgradeReason; newe
   await send(evt('subscription.unpaid', subObj({ id: 'sub_up_1', status: 'unpaid' }), 20, 'evt_up_unpaid'));
   eq(user().plan, 'free', 'downgraded to free');
   eq(user().status, 'unpaid', 'status unpaid');
-  eq(user().downgradeReason, 'creem:subscription.unpaid', 'downgradeReason recorded');
+  eq(user().downgradeReason, 'creem:live_unpaid', 'downgradeReason recorded');
 
   await send(evt('subscription.paid', subObj({ id: 'sub_up_1', status: 'active' }), 30, 'evt_up_recover'));
   eq(user().plan, 'pro', 'recovered to Pro');
@@ -832,6 +887,157 @@ await test('26. Test-mode refund, dispute, and cancel are dry-run only for non-a
   eq(user().plan, 'pro', 'non-allowlisted test account unchanged');
   eq(user().status, 'active', 'status unchanged');
   eq(listDocs('creem_test_events').length, 3, 'all 3 logged to creem_test_events');
+});
+
+// ── Manual resend tests (NEW event id + NEW created_at) ──────────────────────
+
+await test('27. Resent stale subscription.paid (trialing) with NEW id/created_at after cancel does NOT restore on_trial (live & test)', async () => {
+  // Live path
+  seedUser({ plan: 'pro', status: 'cancelled', cancelAtPeriodEnd: true, endsAt: '2099-06-01T00:00:00.000Z', creemSubscriptionId: 'sub_resend_1', creemEventAt: isoAt(10) });
+  liveSubs.set('sub_resend_1', {
+    id: 'sub_resend_1',
+    status: 'scheduled_cancel',
+    product: { id: PROD.monthly },
+    current_period_end_date: '2099-06-01T00:00:00.000Z'
+  });
+  const rLive = await send(evt('subscription.paid', subObj({ id: 'sub_resend_1', status: 'trialing' }), 99, 'evt_resend_new_id_live'));
+  eq(rLive.status, 200, 'live resend 200');
+  eq(user().plan, 'pro', 'live keeps Pro until endsAt');
+  eq(user().status, 'cancelled', 'live status stays cancelled, NOT on_trial');
+  eq(user().cancelAtPeriodEnd, true, 'cancelAtPeriodEnd preserved');
+  assert(lastFetch.url.startsWith('https://api.creem.io/v1/subscriptions/sub_resend_1'), 'live uses prod API base');
+
+  // Test path
+  resetMock();
+  setEnv({ mode: 'test', grantUids: UID });
+  seedUser({ plan: 'pro', status: 'cancelled', billingMode: 'test', planSource: 'creem_test', cancelAtPeriodEnd: true, endsAt: '2099-06-01T00:00:00.000Z', creemSubscriptionId: 'sub_resend_t1', creemEventAt: isoAt(10) });
+  liveSubs.set('sub_resend_t1', {
+    id: 'sub_resend_t1',
+    status: 'scheduled_cancel',
+    product: { id: PROD.monthly },
+    current_period_end_date: '2099-06-01T00:00:00.000Z'
+  });
+  const rTest = await send(evt('subscription.paid', subObj({ id: 'sub_resend_t1', mode: 'test', status: 'trialing' }), 99, 'evt_resend_new_id_test'));
+  eq(rTest.status, 200, 'test resend 200');
+  eq(user().status, 'cancelled', 'test status stays cancelled, NOT on_trial');
+  eq(user().cancelAtPeriodEnd, true, 'test cancelAtPeriodEnd preserved');
+  assert(lastFetch.url.startsWith('https://test-api.creem.io/v1/subscriptions/sub_resend_t1'), 'test uses test API base');
+});
+
+await test('28. Refunded account does NOT regain access on resend even if live API returns active; new sub still grants', async () => {
+  seedUser({ plan: 'free', status: 'refunded', creemSubscriptionId: 'sub_ref_live', creemEventAt: isoAt(10) });
+  liveSubs.set('sub_ref_live', {
+    id: 'sub_ref_live',
+    status: 'active',
+    product: { id: PROD.monthly },
+    current_period_end_date: '2099-06-01T00:00:00.000Z'
+  });
+  await send(evt('subscription.active', subObj({ id: 'sub_ref_live', status: 'active' }), 99, 'evt_ref_resend_act'));
+  eq(user().plan, 'free', 'refunded blocks resent subscription.active');
+  eq(user().status, 'refunded', 'status stays refunded');
+
+  await send(evt('subscription.paid', subObj({ id: 'sub_ref_live', status: 'active' }), 100, 'evt_ref_resend_paid'));
+  eq(user().plan, 'free', 'refunded blocks resent subscription.paid');
+
+  // Genuinely new subscription ID still grants.
+  liveSubs.set('sub_brand_new', {
+    id: 'sub_brand_new',
+    status: 'active',
+    product: { id: PROD.monthly },
+    current_period_end_date: '2099-07-01T00:00:00.000Z'
+  });
+  await send(evt('subscription.active', subObj({ id: 'sub_brand_new', status: 'active' }), 101, 'evt_ref_new_sub'));
+  eq(user().plan, 'pro', 'new subscription grants after refund');
+  eq(user().creemSubscriptionId, 'sub_brand_new', 'new sub ID saved');
+});
+
+await test('29. Disputed account does NOT regain access on resend even if live API returns active', async () => {
+  seedUser({ plan: 'free', status: 'disputed', creemSubscriptionId: 'sub_disp_live', creemEventAt: isoAt(10) });
+  liveSubs.set('sub_disp_live', {
+    id: 'sub_disp_live',
+    status: 'active',
+    product: { id: PROD.monthly },
+    current_period_end_date: '2099-06-01T00:00:00.000Z'
+  });
+  await send(evt('subscription.active', subObj({ id: 'sub_disp_live', status: 'active' }), 99, 'evt_disp_resend_act'));
+  eq(user().plan, 'free', 'disputed blocks resent subscription.active');
+  eq(user().status, 'disputed', 'status stays disputed');
+});
+
+await test('30. Expired account does NOT regain access when resent subscription.active sees live canceled', async () => {
+  seedUser({ plan: 'free', status: 'expired', creemSubscriptionId: 'sub_exp_live', creemEventAt: isoAt(10) });
+  liveSubs.set('sub_exp_live', {
+    id: 'sub_exp_live',
+    status: 'canceled',
+    product: { id: PROD.monthly },
+    current_period_end_date: '2020-01-01T00:00:00.000Z'
+  });
+  await send(evt('subscription.active', subObj({ id: 'sub_exp_live', status: 'active' }), 99, 'evt_exp_resend_act'));
+  eq(user().plan, 'free', 'expired stays free when live sub is canceled');
+  eq(user().status, 'expired', 'status stays expired');
+});
+
+await test('31. Resubscribed active account is NOT downgraded by resent stale subscription.canceled or unpaid', async () => {
+  seedUser({ plan: 'pro', status: 'active', creemSubscriptionId: 'sub_resub_live', creemEventAt: isoAt(10) });
+  liveSubs.set('sub_resub_live', {
+    id: 'sub_resub_live',
+    status: 'active',
+    product: { id: PROD.monthly },
+    current_period_end_date: '2099-08-01T00:00:00.000Z',
+    next_transaction_date: '2099-08-01T00:00:00.000Z'
+  });
+  await send(evt('subscription.canceled', subObj({ id: 'sub_resub_live', status: 'canceled', current_period_end_date: '2020-01-01T00:00:00.000Z' }), 99, 'evt_stale_cancel'));
+  eq(user().plan, 'pro', 'stays Pro on stale cancel resend');
+  eq(user().status, 'active', 'stays active');
+
+  await send(evt('subscription.unpaid', subObj({ id: 'sub_resub_live', status: 'unpaid' }), 100, 'evt_stale_unpaid'));
+  eq(user().plan, 'pro', 'stays Pro on stale unpaid resend');
+  eq(user().status, 'active', 'stays active');
+});
+
+await test('32. Creem fetch failure returns 500, changes nothing, and does not mark processed (live & test)', async () => {
+  seedUser({ plan: 'pro', status: 'cancelled', cancelAtPeriodEnd: true, endsAt: '2099-06-01T00:00:00.000Z', creemSubscriptionId: 'sub_err_1', creemEventAt: isoAt(10) });
+  fetchFailure = { status: 500, body: {} };
+  const r500 = await send(evt('subscription.paid', subObj({ id: 'sub_err_1' }), 20, 'evt_fetch_500'));
+  eq(r500.status, 500, 'HTTP 500 from Creem returns 500');
+  eq(user().status, 'cancelled', 'user unchanged');
+  eq(getDoc('creem_processed_events/evt_fetch_500'), null, 'not marked processed');
+
+  fetchFailure = new Error('AbortError: timeout');
+  const rTimeout = await send(evt('subscription.paid', subObj({ id: 'sub_err_1' }), 21, 'evt_fetch_timeout'));
+  eq(rTimeout.status, 500, 'timeout returns 500');
+  eq(getDoc('creem_processed_events/evt_fetch_timeout'), null, 'not marked processed on timeout');
+
+  // Test path fetch failure also returns 500 and writes nothing to creem_test_events.
+  setEnv({ mode: 'test', grantUids: UID });
+  const rTestErr = await send(evt('subscription.paid', subObj({ id: 'sub_err_1', mode: 'test' }), 22, 'evt_fetch_test_err'));
+  eq(rTestErr.status, 500, 'test fetch failure returns 500');
+  eq(listDocs('creem_test_events').length, 0, 'no test event recorded on failure');
+
+  // Missing API config fails closed with 503.
+  fetchFailure = null;
+  setEnv({ mode: 'prod', apiKey: '', apiBase: '' });
+  const r503 = await send(evt('subscription.paid', subObj({ id: 'sub_err_1' }), 23, 'evt_fetch_no_cfg'));
+  eq(r503.status, 503, 'missing CREEM_API_KEY/BASE returns 503');
+  eq(getDoc('creem_processed_events/evt_fetch_no_cfg'), null, 'not marked processed on 503');
+});
+
+await test('33. Unmatched subscription grant resend where live sub is canceled does NOT grant or record unmatched grant', async () => {
+  liveSubs.set('sub_unm_can', {
+    id: 'sub_unm_can',
+    status: 'canceled',
+    product: { id: PROD.monthly },
+    current_period_end_date: '2020-01-01T00:00:00.000Z'
+  });
+  const r = await send(evt('subscription.active', subObj({
+    id: 'sub_unm_can',
+    customer: { id: 'cust_unm', email: 'ghost@example.com' },
+    metadata: {}
+  }), 50, 'evt_unm_can_resend'));
+  eq(r.status, 200, 'returns 200');
+  eq(r.body.skipped, 'no_user_found', 'skipped no_user_found');
+  eq(listDocs('creem_unmatched_events').length, 0, 'canceled sub not recorded as unmatched grant');
+  eq(getDoc('users/ghost@example.com'), null, 'no placeholder created');
 });
 
 console.log(`\nWebhook tests: ${passed} passed, ${failed} failed`);

@@ -19,6 +19,7 @@ import { normalizeEmail } from './_email.js';
  */
 
 const LOG = '[Creem Webhook]';
+const CREEM_SUB_FETCH_TIMEOUT_MS = 5_000;
 
 // Server-only Firestore collections (explicitly denied in firestore.rules).
 // Every processed live Creem event ID is checked and written inside the same runTransaction
@@ -412,6 +413,8 @@ export function decideCreemWrite(docData, m, nowMs = Date.now()) {
     if (t === 'checkout.completed' && d.status === 'lifetime' && orderMatch) return skip('duplicate_order');
     if (sameSub) {
       if (isProtected) return skip('protected_plan_source_same_id');
+      // Refunded and disputed subscriptions must never regain access from a resend or live status fetch.
+      if (d.status === 'refunded' || d.status === 'disputed') return skip('resurrect_blocked');
       if (older) return skip('out_of_order');
       const canResurrect =
         (d.status === 'unpaid' && isStrictlyNewer(d.creemEventAt, m.eventAtIso))
@@ -672,6 +675,187 @@ async function applyToDocInTransaction(db, docRef, m, planSource, nowMs) {
   });
 }
 
+export async function fetchLiveCreemSubscription(subscriptionId, config, { timeoutMs = CREEM_SUB_FETCH_TIMEOUT_MS } = {}) {
+  const url = `${config.apiBase}/v1/subscriptions/${encodeURIComponent(subscriptionId)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { 'x-api-key': config.apiKey },
+      signal: controller.signal
+    });
+    if (!res.ok) {
+      throw new Error(`Creem subscription fetch failed with HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    if (!data || typeof data !== 'object' || typeof data.status !== 'string' || !data.status.trim()) {
+      throw new Error('Creem subscription fetch returned invalid payload');
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Rewrites a mapped subscription.* event using the authoritative live subscription
+ * returned by GET /v1/subscriptions/{id} so stale snapshots and manual resends
+ * (which carry a new event id and created_at) cannot revert current state.
+ */
+export function applyLiveSubscriptionState(m, liveSub, config, nowMs = Date.now()) {
+  const liveStatus = String(liveSub?.status || '').trim().toLowerCase();
+  const periodEnd = toIso(liveSub?.current_period_end_date);
+  const nextTx = toIso(liveSub?.next_transaction_date);
+  const productId = idOf(liveSub?.product) || m.identity.productId;
+  const productKey = resolveCreemPlanKey(productId, config) || m.productKey;
+
+  const base = {
+    billingProvider: 'creem',
+    billingMode: m.payloadMode,
+    creemEventAt: m.eventAtIso,
+    creemLastEventId: m.eventId
+  };
+  if (m.identity.customerId) base.creemCustomerId = m.identity.customerId;
+  if (m.identity.subscriptionId) base.creemSubscriptionId = m.identity.subscriptionId;
+  if (productId) base.creemProductId = productId;
+  if (m.identity.orderId) base.creemOrderId = m.identity.orderId;
+
+  const nextIdentity = { ...m.identity, productId: productId || null };
+
+  switch (liveStatus) {
+    case 'active': {
+      if (!productKey || productKey === 'lifetime') {
+        return { ...m, identity: nextIdentity, productKey, isActivation: false, kind: 'ignore', reason: 'unknown_product', fields: {} };
+      }
+      return {
+        ...m,
+        identity: nextIdentity,
+        productKey,
+        isActivation: true,
+        kind: 'grant',
+        reason: 'live_active',
+        fields: {
+          ...base,
+          status: 'active',
+          billingCycle: productKey,
+          cancelAtPeriodEnd: false,
+          renewsAt: nextTx || periodEnd,
+          endsAt: null
+        }
+      };
+    }
+
+    case 'trialing': {
+      if (!productKey || productKey === 'lifetime') {
+        return { ...m, identity: nextIdentity, productKey, isActivation: false, kind: 'ignore', reason: 'unknown_product', fields: {} };
+      }
+      return {
+        ...m,
+        identity: nextIdentity,
+        productKey,
+        isActivation: true,
+        kind: 'grant',
+        reason: 'live_trialing',
+        fields: {
+          ...base,
+          status: 'on_trial',
+          billingCycle: productKey,
+          cancelAtPeriodEnd: false,
+          renewsAt: nextTx || periodEnd,
+          endsAt: null,
+          trialEndsAt: periodEnd
+        }
+      };
+    }
+
+    case 'scheduled_cancel':
+    case 'canceled': {
+      const periodEndMs = periodEnd ? Date.parse(periodEnd) : NaN;
+      if (!isNaN(periodEndMs) && periodEndMs > nowMs) {
+        return {
+          ...m,
+          identity: nextIdentity,
+          productKey,
+          isActivation: false,
+          kind: 'cancel_scheduled',
+          reason: 'live_scheduled_cancel',
+          fields: {
+            ...base,
+            status: 'cancelled',
+            cancelAtPeriodEnd: true,
+            renewsAt: null,
+            endsAt: periodEnd,
+            ...(productKey && productKey !== 'lifetime' ? { billingCycle: productKey } : {})
+          }
+        };
+      }
+      return {
+        ...m,
+        identity: nextIdentity,
+        productKey,
+        isActivation: false,
+        kind: 'downgrade',
+        reason: 'live_canceled',
+        downgradeReason: 'creem:live_canceled',
+        fields: {
+          ...base,
+          status: 'expired',
+          cancelAtPeriodEnd: false,
+          renewsAt: null,
+          endsAt: periodEnd || toIso(liveSub?.canceled_at) || m.eventAtIso
+        }
+      };
+    }
+
+    case 'unpaid':
+      return {
+        ...m,
+        identity: nextIdentity,
+        productKey,
+        isActivation: false,
+        kind: 'downgrade',
+        reason: 'live_unpaid',
+        downgradeReason: 'creem:live_unpaid',
+        fields: { ...base, status: 'unpaid', cancelAtPeriodEnd: false, renewsAt: null }
+      };
+
+    case 'paused':
+      return {
+        ...m,
+        identity: nextIdentity,
+        productKey,
+        isActivation: false,
+        kind: 'pause',
+        reason: 'live_paused',
+        fields: { ...base, status: 'paused' }
+      };
+
+    case 'past_due':
+    case 'incomplete':
+      return {
+        ...m,
+        identity: nextIdentity,
+        productKey,
+        isActivation: false,
+        kind: 'ignore',
+        reason: `live_${liveStatus}`,
+        fields: {}
+      };
+
+    default:
+      return {
+        ...m,
+        identity: nextIdentity,
+        productKey,
+        isActivation: false,
+        kind: 'ignore',
+        reason: 'live_unknown_status',
+        fields: {}
+      };
+  }
+}
+
 export async function handleCreemWebhook({ req, res, rawBody, admin, db, env = process.env }) {
   const config = getCreemConfig(env);
 
@@ -690,7 +874,7 @@ export async function handleCreemWebhook({ req, res, rawBody, admin, db, env = p
   try { payload = JSON.parse(rawBody); } catch { return res.status(400).send('Invalid JSON'); }
   if (!payload?.id || !payload?.eventType) return res.status(400).send('Invalid event');
 
-  const m = mapCreemEvent(payload, config);
+  let m = mapCreemEvent(payload, config);
 
   if (m.payloadMode !== config.expectedMode) {
     console.warn(`${LOG} Rejected event ${m.eventId} (${m.eventType}): payload mode "${payload?.object?.mode ?? payload?.mode ?? 'missing'}" does not match expected "${config.expectedMode}"`);
@@ -708,6 +892,35 @@ export async function handleCreemWebhook({ req, res, rawBody, admin, db, env = p
   }
 
   try {
+    // Fast-path replay check for live events before making an outbound API call.
+    if (m.payloadMode === 'prod') {
+      const eventRef = getProcessedEventRef(db, m.eventId);
+      if (!eventRef) return res.status(400).send('Invalid event');
+      const existingEvent = await eventRef.get();
+      if (existingEvent.exists) {
+        console.log(`${LOG} Event: ${m.eventType} | Action: SKIPPED | Reason: duplicate_event`);
+        return res.status(200).json({ received: true, skipped: 'duplicate_event' });
+      }
+    }
+
+    // For subscription.* events (live and test), fetch authoritative state from Creem
+    // so manual resends (new event id + new created_at) cannot apply stale snapshots.
+    if (m.eventType.startsWith('subscription.') && m.identity.subscriptionId) {
+      if (!config.apiKey || !config.apiBase) {
+        console.error(`${LOG} Rejected: CREEM_API_KEY or CREEM_API_BASE is not configured for subscription fetch`);
+        return res.status(503).send('Creem webhook API not configured');
+      }
+      const liveSub = await fetchLiveCreemSubscription(m.identity.subscriptionId, config);
+      m = applyLiveSubscriptionState(m, liveSub, config, Date.now());
+      if (m.kind === 'ignore') {
+        console.log(`${LOG} Event: ${m.eventType} | Action: IGNORED (live state) | Reason: ${m.reason}`);
+        if (m.payloadMode === 'test') {
+          await recordTestEvent(db, m, { outcome: 'ignored', reason: m.reason, applied: [] });
+        }
+        return res.status(200).json({ received: true, skipped: m.reason });
+      }
+    }
+
     if (m.payloadMode === 'test') {
       return await handleTestEvent({ res, db, admin, m, config });
     }
