@@ -2,6 +2,8 @@
 
 Minimal Vercel serverless starter for Creem billing backed by Firebase Auth and Cloud Firestore.
 
+Extracted from [OpenQR](https://openqr.tech)'s billing code. A fuller kit is coming soon at [Baycord](https://baycord.novastrikes.com/?ref=creem-starter).
+
 ## What Is Included
 
 - **`api/_creem.js` + `api/webhook.js`** — Creem webhook endpoint (`POST /api/webhook`):
@@ -37,10 +39,11 @@ If a live grant webhook still arrives without a matching user:
 
 All commands below assume Windows PowerShell and Node.js 18+ (required for built-in `fetch` used in `api/billing.js`).
 
-### Step 1: Install dependencies
+### Step 1: Clone and install dependencies
 
 ```powershell
-cd F:\creem-firebase-starter
+git clone https://github.com/NvxStrikes/Creem-Starter.git
+cd Creem-Starter
 npm install
 ```
 
@@ -142,7 +145,7 @@ Write-Host "UID: $uid"
 *(Firebase Auth ID tokens expire after about 1 hour; re-run `signInWithPassword` if you get `401`.)*
 
 If you want test-mode webhooks to actually update this test user's `users/{uid}` document:
-1. Create a `users/<UID>` document in Firestore (e.g., `{ "uid": "<UID>", "email": "test-buyer@example.com", "plan": "free" }`) — or let `resolveCreemTargetUsers` create it when `metadata.uid` matches.
+1. Create a `users/<UID>` document in Firestore (e.g., `{ "uid": "<UID>", "email": "test-buyer@example.com", "plan": "free" }`). **Test-mode webhooks do not create missing `users/{uid}` documents** (`handleTestEvent` sets `createUidDocIfMissing: false`; only live grant events create a missing doc for an existing Firebase Auth user).
 2. Add `$uid` to `CREEM_TEST_GRANT_UIDS` in Vercel and **redeploy**.
 
 ### Step 7: Test the three billing endpoints from PowerShell
