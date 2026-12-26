@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "rewrites": [
+    {
+      "source": "/api/create-checkout",
+      "destination": "/api/billing?action=create-checkout"
+    },
+    {
+      "source": "/api/portal-link",
+      "destination": "/api/billing?action=portal-link"
+    },
+    {
+      "source": "/api/billing-status",
+      "destination": "/api/billing?action=status"
+    }
+  ]
+}

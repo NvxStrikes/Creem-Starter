@@ -1,0 +1,12 @@
+{
+  "name": "creem-firebase-starter",
+  "version": "0.1.0",
+  "description": "Minimal Creem billing starter (checkout, atomic webhook, customer portal) for Firebase & Vercel",
+  "type": "module",
+  "scripts": {
+    "test": "node scripts/test-creem-webhook.js && node scripts/test-billing-endpoints.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^12.0.0"
+  }
+}

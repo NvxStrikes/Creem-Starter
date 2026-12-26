@@ -1,0 +1,43 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Users can read only their own document.
+    // All billing and Creem fields are server-only (written via Firebase Admin SDK).
+    match /users/{userId} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow create: if request.auth != null
+                    && request.auth.uid == userId
+                    && (!('plan' in request.resource.data) || request.resource.data.plan == 'free')
+                    && !request.resource.data.keys().hasAny([
+                      'planSource', 'status', 'billingProvider', 'billingMode', 'billingCycle',
+                      'cancelAtPeriodEnd', 'renewsAt', 'endsAt', 'trialEndsAt', 'proExpiresAt',
+                      'downgradeReason', 'planUpdatedAt',
+                      'creemCustomerId', 'creemSubscriptionId', 'creemOrderId',
+                      'creemProductId', 'creemLastTransactionId', 'creemRefundId',
+                      'creemDisputeId', 'creemEventAt', 'creemLastEventId'
+                    ]);
+      allow update: if request.auth != null
+                    && request.auth.uid == userId
+                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                      'plan', 'planSource', 'status', 'billingProvider', 'billingMode', 'billingCycle',
+                      'cancelAtPeriodEnd', 'renewsAt', 'endsAt', 'trialEndsAt', 'proExpiresAt',
+                      'downgradeReason', 'planUpdatedAt',
+                      'creemCustomerId', 'creemSubscriptionId', 'creemOrderId',
+                      'creemProductId', 'creemLastTransactionId', 'creemRefundId',
+                      'creemDisputeId', 'creemEventAt', 'creemLastEventId'
+                    ]);
+      allow delete: if false;
+    }
+
+    // Server-only collections (Admin SDK only; explicit deny).
+    match /creem_processed_events/{eventId} {
+      allow read, write: if false;
+    }
+    match /creem_test_events/{eventId} {
+      allow read, write: if false;
+    }
+    match /pendingCheckouts/{requestId} {
+      allow read, write: if false;
+    }
+  }
+}
